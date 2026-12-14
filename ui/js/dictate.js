@@ -30,7 +30,7 @@ const STATUS = {
       ...(press ? [...press, " again to finish."] : ["Click the button to finish."]),
       " Press ",
       el("kbd", {}, "Esc"),
-      " to cancel.",
+      " twice to cancel.",
     ],
     action: "Stop dictation",
   },

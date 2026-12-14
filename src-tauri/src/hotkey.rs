@@ -2,10 +2,14 @@
 //! need a regular key, so modifier-only taps are detected with a listen-only
 //! CGEventTap, which also records new shortcuts. Combos with a regular key go
 //! through the plugin, which also keeps the keystroke from reaching the active app.
-//! While dictating, Esc is registered the same way so it cancels without
-//! reaching the active app.
+//! While dictating, pressing Esc twice cancels. The event tap spots the first
+//! press, which still reaches the active app; Esc is then registered like a combo
+//! for a moment, so the second one doesn't.
 
-use std::sync::{Arc, Mutex, mpsc as std_mpsc};
+use std::{
+    sync::{Arc, Mutex, mpsc as std_mpsc},
+    time::{Duration, Instant},
+};
 
 use serde::Serialize;
 use tauri::AppHandle;
@@ -53,17 +57,72 @@ impl TapDetector {
     }
 }
 
-type Toggle = Arc<dyn Fn() + Send + Sync>;
+type Action = Arc<dyn Fn() + Send + Sync>;
 /// `None` means recording was cancelled.
 type Captured = Option<Result<Shortcut, String>>;
 
 const ESCAPE: u16 = 0x35;
+/// How soon after the first Esc is released the second one must be pressed.
+const DOUBLE_ESCAPE: Duration = Duration::from_millis(400);
+
+#[derive(Debug, PartialEq)]
+enum EscapeAction {
+    /// Esc was pressed once; another press cancels.
+    Arm,
+    /// Another key was pressed, so the first Esc no longer counts.
+    Disarm,
+    Cancel,
+}
+
+/// Spots Esc pressed twice in a row while dictating. Counting starts when the
+/// first press is released, so holding Esc never cancels.
+#[derive(Debug, Default)]
+struct EscapeDetector {
+    dictating: bool,
+    down: bool,
+    released: Option<Instant>,
+}
+
+impl EscapeDetector {
+    /// Returns whether this changed anything.
+    fn set_dictating(&mut self, dictating: bool) -> bool {
+        let changed = self.dictating != dictating;
+        if changed {
+            *self = Self {
+                dictating,
+                ..Self::default()
+            };
+        }
+        changed
+    }
+
+    fn key_down(&mut self, escape: bool, now: Instant) -> Option<EscapeAction> {
+        let released = self.released.take();
+        self.down = false;
+        if !escape {
+            return released.map(|_| EscapeAction::Disarm);
+        }
+        if released.is_some_and(|released| now.duration_since(released) <= DOUBLE_ESCAPE) {
+            return Some(EscapeAction::Cancel);
+        }
+        self.down = self.dictating;
+        None
+    }
+
+    fn escape_up(&mut self, now: Instant) -> Option<EscapeAction> {
+        std::mem::take(&mut self.down).then(|| {
+            self.released = Some(now);
+            EscapeAction::Arm
+        })
+    }
+}
 
 /// State shared with the event tap thread.
 struct Shared {
     shortcut: Shortcut,
     /// Set while recording a new shortcut; the next tap or key goes here.
     capture: Option<oneshot::Sender<Captured>>,
+    escape: EscapeDetector,
 }
 
 impl Shared {
@@ -78,9 +137,10 @@ impl Shared {
         }
     }
 
-    fn key_down(&mut self, keycode: u16, held: Held) {
+    fn key_down(&mut self, keycode: u16, held: Held) -> Option<EscapeAction> {
         let Some(capture) = self.capture.take() else {
-            return;
+            let escape = keycode == ESCAPE && held.is_empty();
+            return self.escape.key_down(escape, Instant::now());
         };
         let captured = if keycode == ESCAPE && held.is_empty() {
             None
@@ -88,6 +148,7 @@ impl Shared {
             Some(Shortcut::combo(held, keycode))
         };
         let _ = capture.send(captured);
+        None
     }
 
     fn cancel_capture(&mut self) {
@@ -100,7 +161,7 @@ impl Shared {
 pub struct Hotkey {
     app: AppHandle,
     shared: Arc<Mutex<Shared>>,
-    toggle: Toggle,
+    toggle: Action,
     tap: HotkeyStatus,
     /// The combo currently registered with the global-shortcut plugin.
     combo: Mutex<Option<HotKey>>,
@@ -114,13 +175,20 @@ impl Hotkey {
         toggle: impl Fn() + Send + Sync + 'static,
         cancel: impl Fn() + Send + Sync + 'static,
     ) -> Self {
-        let toggle: Toggle = Arc::new(toggle);
-        let escape = spawn_escape(app.clone(), Arc::new(cancel));
+        let toggle: Action = Arc::new(toggle);
+        let cancel: Action = Arc::new(cancel);
+        let escape = spawn_escape(app.clone(), Arc::clone(&cancel));
         let shared = Arc::new(Mutex::new(Shared {
             shortcut: shortcut.clone(),
             capture: None,
+            escape: EscapeDetector::default(),
         }));
-        let tap = spawn_tap(Arc::clone(&shared), Arc::clone(&toggle));
+        let tap = spawn_tap(
+            Arc::clone(&shared),
+            Arc::clone(&toggle),
+            cancel,
+            escape.clone(),
+        );
         let hotkey = Self {
             app: app.clone(),
             shared,
@@ -175,10 +243,13 @@ impl Hotkey {
         self.shared.lock().unwrap().cancel_capture();
     }
 
-    /// Takes over Esc while dictating so it cancels. Never blocks: the plugin
-    /// waits for the main thread, which may be the caller.
+    /// Pressing Esc twice cancels only while dictating. Never waits for the main
+    /// thread, which may be the caller.
     pub fn set_dictating(&self, dictating: bool) {
-        let _ = self.escape.lock().unwrap().send(dictating);
+        let changed = self.shared.lock().unwrap().escape.set_dictating(dictating);
+        if changed && !dictating {
+            let _ = self.escape.lock().unwrap().send(false);
+        }
     }
 
     fn register(&self, next: Option<HotKey>) -> Result<(), String> {
@@ -211,35 +282,33 @@ impl Hotkey {
     }
 }
 
-/// Registers or releases Esc on its own thread, always applying the latest wanted state.
-fn spawn_escape(app: AppHandle, cancel: Toggle) -> std_mpsc::Sender<bool> {
+/// Takes over Esc on its own thread for as long as a second press would cancel,
+/// so that press doesn't reach the active app. `true` opens that window, `false`
+/// closes it early.
+fn spawn_escape(app: AppHandle, cancel: Action) -> std_mpsc::Sender<bool> {
     let (sender, receiver) = std_mpsc::channel::<bool>();
     let spawned = std::thread::Builder::new()
         .name("escape".into())
         .spawn(move || {
             let escape = HotKey::new(None, Code::Escape);
             let shortcuts = app.global_shortcut();
-            let mut registered = false;
-            while let Ok(mut wanted) = receiver.recv() {
-                while let Ok(next) = receiver.try_recv() {
-                    wanted = next;
-                }
-                if wanted == registered {
+            while let Ok(armed) = receiver.recv() {
+                if !armed {
                     continue;
                 }
-                let result = if wanted {
-                    let cancel = Arc::clone(&cancel);
-                    shortcuts.on_shortcut(escape, move |_app, _shortcut, event| {
-                        if event.state == ShortcutState::Pressed {
-                            cancel();
-                        }
-                    })
-                } else {
-                    shortcuts.unregister(escape)
-                };
-                match result {
-                    Ok(()) => registered = wanted,
-                    Err(error) => eprintln!("could not update the Esc shortcut: {error}"),
+                let cancel = Arc::clone(&cancel);
+                let registered = shortcuts.on_shortcut(escape, move |_app, _shortcut, event| {
+                    if event.state == ShortcutState::Pressed {
+                        cancel();
+                    }
+                });
+                if let Err(error) = registered {
+                    eprintln!("could not take over Esc: {error}");
+                    continue;
+                }
+                while let Ok(true) = receiver.recv_timeout(DOUBLE_ESCAPE) {}
+                if let Err(error) = shortcuts.unregister(escape) {
+                    eprintln!("could not release Esc: {error}");
                 }
             }
         });
@@ -269,7 +338,12 @@ fn combo_hotkey(shortcut: &Shortcut) -> Result<Option<HotKey>, String> {
 }
 
 #[cfg(target_os = "macos")]
-fn spawn_tap(shared: Arc<Mutex<Shared>>, toggle: Toggle) -> HotkeyStatus {
+fn spawn_tap(
+    shared: Arc<Mutex<Shared>>,
+    toggle: Action,
+    cancel: Action,
+    escape: std_mpsc::Sender<bool>,
+) -> HotkeyStatus {
     use std::cell::RefCell;
 
     use core_foundation::runloop::CFRunLoop;
@@ -288,6 +362,13 @@ fn spawn_tap(shared: Arc<Mutex<Shared>>, toggle: Toggle) -> HotkeyStatus {
         .name("hotkey".into())
         .spawn(move || {
             let detector = RefCell::new(TapDetector::default());
+            // Must run without `shared` locked, since cancelling locks it again.
+            let act = |action: Option<EscapeAction>| match action {
+                Some(EscapeAction::Arm) => drop(escape.send(true)),
+                Some(EscapeAction::Disarm) => drop(escape.send(false)),
+                Some(EscapeAction::Cancel) => cancel(),
+                None => {}
+            };
 
             let result = CGEventTap::with_enabled(
                 CGEventTapLocation::Session,
@@ -296,6 +377,7 @@ fn spawn_tap(shared: Arc<Mutex<Shared>>, toggle: Toggle) -> HotkeyStatus {
                 vec![
                     CGEventType::FlagsChanged,
                     CGEventType::KeyDown,
+                    CGEventType::KeyUp,
                     CGEventType::LeftMouseDown,
                     CGEventType::RightMouseDown,
                     CGEventType::OtherMouseDown,
@@ -316,7 +398,17 @@ fn spawn_tap(shared: Arc<Mutex<Shared>>, toggle: Toggle) -> HotkeyStatus {
                             if repeat == 0 {
                                 let keycode = event
                                     .get_integer_value_field(EventField::KEYBOARD_EVENT_KEYCODE);
-                                shared.lock().unwrap().key_down(keycode as u16, held);
+                                let action = shared.lock().unwrap().key_down(keycode as u16, held);
+                                act(action);
+                            }
+                        }
+                        CGEventType::KeyUp => {
+                            let keycode =
+                                event.get_integer_value_field(EventField::KEYBOARD_EVENT_KEYCODE);
+                            if keycode as u16 == ESCAPE {
+                                let action =
+                                    shared.lock().unwrap().escape.escape_up(Instant::now());
+                                act(action);
                             }
                         }
                         _ => detector.borrow_mut().interrupt(),
@@ -342,7 +434,12 @@ fn spawn_tap(shared: Arc<Mutex<Shared>>, toggle: Toggle) -> HotkeyStatus {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn spawn_tap(_shared: Arc<Mutex<Shared>>, _toggle: Toggle) -> HotkeyStatus {
+fn spawn_tap(
+    _shared: Arc<Mutex<Shared>>,
+    _toggle: Action,
+    _cancel: Action,
+    _escape: std_mpsc::Sender<bool>,
+) -> HotkeyStatus {
     HotkeyStatus::Unavailable
 }
 
@@ -405,6 +502,7 @@ mod tests {
         let mut shared = Shared {
             shortcut: Shortcut::default(),
             capture: None,
+            escape: EscapeDetector::default(),
         };
         assert!(shared.tapped(held(&[Key::RightCommand, Key::LeftOption])));
         assert!(!shared.tapped(held(&[Key::LeftCommand])));
@@ -417,6 +515,7 @@ mod tests {
         let mut shared = Shared {
             shortcut: Shortcut::default(),
             capture: Some(sender),
+            escape: EscapeDetector::default(),
         };
         assert!(!shared.tapped(held(&[Key::LeftCommand, Key::LeftOption])));
         assert_eq!(
@@ -434,6 +533,7 @@ mod tests {
         let mut shared = Shared {
             shortcut: Shortcut::default(),
             capture: Some(sender),
+            escape: EscapeDetector::default(),
         };
         shared.key_down(0x31, held(&[Key::LeftOption]));
         assert_eq!(
@@ -451,10 +551,59 @@ mod tests {
         let mut shared = Shared {
             shortcut: Shortcut::default(),
             capture: Some(sender),
+            escape: EscapeDetector::default(),
         };
         shared.key_down(ESCAPE, NONE);
         assert_eq!(receiver.try_recv().unwrap(), None);
         assert!(shared.capture.is_none());
+    }
+
+    /// A detector that saw one clean Esc, released at the returned time.
+    fn escape_once() -> (EscapeDetector, Instant) {
+        let mut escape = EscapeDetector::default();
+        escape.set_dictating(true);
+        let now = Instant::now();
+        assert_eq!(escape.key_down(true, now), None);
+        assert_eq!(escape.escape_up(now), Some(EscapeAction::Arm));
+        (escape, now)
+    }
+
+    #[test]
+    fn two_quick_escapes_cancel() {
+        let (mut escape, released) = escape_once();
+        let second = released + Duration::from_millis(150);
+        assert_eq!(escape.key_down(true, second), Some(EscapeAction::Cancel));
+        assert_eq!(escape.escape_up(second), None);
+    }
+
+    #[test]
+    fn slow_escapes_start_over() {
+        let (mut escape, released) = escape_once();
+        let late = released + DOUBLE_ESCAPE + Duration::from_millis(1);
+        assert_eq!(escape.key_down(true, late), None);
+        assert_eq!(escape.escape_up(late), Some(EscapeAction::Arm));
+        assert_eq!(escape.key_down(true, late), Some(EscapeAction::Cancel));
+    }
+
+    #[test]
+    fn another_key_between_escapes_starts_over() {
+        let (mut escape, now) = escape_once();
+        assert_eq!(escape.key_down(false, now), Some(EscapeAction::Disarm));
+        assert_eq!(escape.key_down(true, now), None);
+    }
+
+    #[test]
+    fn escape_only_counts_while_dictating() {
+        let mut escape = EscapeDetector::default();
+        let now = Instant::now();
+        assert_eq!(escape.key_down(true, now), None);
+        assert_eq!(escape.escape_up(now), None);
+
+        // Live transcript updates repeat the state and must not forget the first Esc.
+        let (mut escape, now) = escape_once();
+        assert!(!escape.set_dictating(true));
+        assert!(escape.set_dictating(false));
+        assert_eq!(escape.key_down(true, now), None);
     }
 
     #[test]
