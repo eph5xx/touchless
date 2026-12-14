@@ -19,6 +19,17 @@ pub const SAMPLE_RATES: [u32; 6] = [16_000, 48_000, 44_100, 24_000, 22_050, 8_00
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Safety limit for waiting on unanswered commits after the user stops.
 const FINALIZE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long to wait for a polite goodbye on a connection that may be dead.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
+const CLOSED: &str = "ElevenLabs closed the connection";
+/// Server errors that would only repeat after reconnecting.
+const PERMANENT_ERRORS: [&str; 5] = [
+    "auth_error",
+    "quota_exceeded",
+    "unaccepted_terms",
+    "invalid_request",
+    "input_error",
+];
 /// Upper bound for waiting on outstanding `edited_transcript` events after the
 /// user stops, when an edit instruction is set.
 const EDIT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -36,8 +47,7 @@ const BACKGROUND_WINDOW: Duration = Duration::from_secs(5);
 const SPEECH_RATIO: f64 = 3.0;
 /// ...and at least this loud (in 16-bit sample units, about -50 dBFS).
 const MIN_SPEECH_LEVEL: f64 = 100.0;
-/// Lower bar for "something may have been said", used to decide whether the
-/// final commit is needed, so soft last words are never skipped.
+/// Lower bar for "something may have been said", used to tell a silent recording.
 const VOICE_RATIO: f64 = 2.0;
 
 #[derive(Debug, PartialEq)]
@@ -53,13 +63,30 @@ pub enum TranscriptEvent {
     Language(String),
 }
 
+/// A session that ended before everything was transcribed.
+#[derive(Debug)]
+pub struct Interrupted {
+    pub error: String,
+    /// Whether reconnecting may help.
+    pub retry: bool,
+    /// Every chunk that still needs transcribing, oldest first.
+    pub audio: Vec<Vec<u8>>,
+    /// What the server had heard in the start of `audio`, not final.
+    pub partial: String,
+}
+
 #[derive(Debug, PartialEq)]
 enum ServerMessage {
     SessionStarted(serde_json::Value),
     Partial(String),
     Committed(String),
-    Edited { text: String, edited: String },
+    Edited {
+        text: String,
+        edited: String,
+    },
     Language(String),
+    /// A commit had too little new audio to transcribe.
+    Throttled,
     Error(String),
     Other,
 }
@@ -83,6 +110,7 @@ fn parse_server_message(text: &str) -> ServerMessage {
             edited: field("edited_text"),
         },
         "committed_transcript_with_timestamps" => ServerMessage::Language(field("language_code")),
+        "commit_throttled" => ServerMessage::Throttled,
         _ => match value["error"].as_str() {
             Some(error) => ServerMessage::Error(format!("{message_type}: {error}")),
             None => ServerMessage::Other,
@@ -128,7 +156,6 @@ struct Segmenter {
     /// Samples of quiet since the last speech chunk.
     quiet: usize,
     speech: bool,
-    voice: bool,
     /// Whether any chunk so far may have contained speech; never reset.
     heard_voice: bool,
 }
@@ -145,7 +172,6 @@ impl Segmenter {
             uncommitted: 0,
             quiet: 0,
             speech: false,
-            voice: false,
             heard_voice: false,
         }
     }
@@ -164,7 +190,6 @@ impl Segmenter {
             .fold(f64::INFINITY, f64::min);
         let is_speech = level > (background * SPEECH_RATIO).max(MIN_SPEECH_LEVEL);
         if level > (background * VOICE_RATIO).max(MIN_SPEECH_LEVEL) {
-            self.voice = true;
             self.heard_voice = true;
         }
 
@@ -196,16 +221,10 @@ impl Segmenter {
         commit
     }
 
-    /// Whether the audio since the last commit may contain speech.
-    fn has_voice(&self) -> bool {
-        self.voice
-    }
-
     fn committed(&mut self) {
         self.uncommitted = 0;
         self.quiet = 0;
         self.speech = false;
-        self.voice = false;
     }
 }
 
@@ -251,6 +270,8 @@ pub struct ElevenLabs {
     /// With manual commits every `committed_transcript` answers one of ours.
     commits_sent: usize,
     commits_answered: usize,
+    /// Audio of each commit that is not answered yet, then the uncommitted audio.
+    unanswered: VecDeque<Vec<Vec<u8>>>,
 }
 
 impl ElevenLabs {
@@ -287,6 +308,7 @@ impl ElevenLabs {
             segmenter: Segmenter::new(sample_rate),
             commits_sent: 0,
             commits_answered: 0,
+            unanswered: VecDeque::from([Vec::new()]),
         })
     }
 
@@ -315,129 +337,155 @@ impl ElevenLabs {
         result
     }
 
-    /// Streams audio until the channel closes, then commits whatever speech is
-    /// still uncommitted and waits until every commit is answered. The latest
-    /// partial transcript is reported as committed if the server never confirms
-    /// it, so no speech is lost.
+    /// Transcribes `backlog` and then `audio` until that channel closes, and waits
+    /// until every commit is answered. If that fails, returns the audio that still
+    /// needs transcribing, so no speech is lost.
     pub async fn run(
         mut self,
-        audio: mpsc::UnboundedReceiver<Vec<u8>>,
+        backlog: Vec<Vec<u8>>,
+        audio: &mut mpsc::UnboundedReceiver<Vec<u8>>,
         mut on_event: impl FnMut(TranscriptEvent),
-    ) -> Result<()> {
-        let result = self.transcribe(audio, &mut on_event).await;
-        let _ = self.socket.close(None).await;
+    ) -> std::result::Result<(), Interrupted> {
+        let result = self.transcribe(backlog, audio, &mut on_event).await;
+        let _ = tokio::time::timeout(CLOSE_TIMEOUT, self.socket.close(None)).await;
         result
     }
 
     async fn transcribe(
         &mut self,
-        audio: mpsc::UnboundedReceiver<Vec<u8>>,
+        backlog: Vec<Vec<u8>>,
+        audio: &mut mpsc::UnboundedReceiver<Vec<u8>>,
         on_event: &mut impl FnMut(TranscriptEvent),
-    ) -> Result<()> {
+    ) -> std::result::Result<(), Interrupted> {
         let mut pending = String::new();
-        let result = self.stream(audio, &mut pending, on_event).await;
-        if !pending.is_empty() {
-            on_event(TranscriptEvent::Committed(std::mem::take(&mut pending)));
+        let mut backlog = VecDeque::from(backlog);
+        match self
+            .stream(&mut backlog, audio, &mut pending, on_event)
+            .await
+        {
+            Ok(()) => {
+                // Left over when the last commit was too short for the server.
+                if !pending.is_empty() {
+                    on_event(TranscriptEvent::Committed(pending));
+                }
+                Ok(())
+            }
+            Err(error) => {
+                let error = error.to_string();
+                Err(Interrupted {
+                    retry: !PERMANENT_ERRORS.iter().any(|kind| error.starts_with(kind)),
+                    error,
+                    audio: self.unanswered.drain(..).flatten().chain(backlog).collect(),
+                    partial: pending,
+                })
+            }
         }
-        result
     }
 
     async fn stream(
         &mut self,
-        mut audio: mpsc::UnboundedReceiver<Vec<u8>>,
+        backlog: &mut VecDeque<Vec<u8>>,
+        audio: &mut mpsc::UnboundedReceiver<Vec<u8>>,
         pending: &mut String,
         on_event: &mut impl FnMut(TranscriptEvent),
     ) -> Result<()> {
-        let mut sent_audio = false;
         loop {
+            let next = async {
+                match backlog.pop_front() {
+                    Some(chunk) => Some(chunk),
+                    None => audio.recv().await,
+                }
+            };
             tokio::select! {
-                chunk = audio.recv() => {
+                chunk = next => {
                     let Some(chunk) = chunk else { break };
                     if chunk.is_empty() { continue }
                     let commit = self.segmenter.push(&chunk);
-                    self.send_chunk(&chunk, commit).await?;
-                    sent_audio = true;
+                    self.send_chunk(chunk, commit).await?;
                 }
                 message = self.socket.next() => {
-                    let Some(text) = self.handle(message).await? else { return Ok(()) };
+                    let text = self.handle(message).await?.ok_or(CLOSED)?;
                     self.dispatch(&text, pending, on_event)?;
                 }
             }
         }
 
-        if sent_audio {
-            let stopped = Instant::now();
-            // Finalization is best effort: the pending partial transcript is still
-            // a good result if the server rejects or never answers a commit.
-            let hit_limit = self
-                .finalize(pending, on_event)
-                .await
-                .unwrap_or_else(|error| {
-                    eprintln!("ElevenLabs finalization: {error}");
-                    false
-                });
-            eprintln!(
-                "ElevenLabs: {} of {} commit(s) answered, finished {} ms after stop{}",
-                self.commits_answered,
-                self.commits_sent,
-                stopped.elapsed().as_millis(),
-                if hit_limit {
-                    " (hit the safety limit)"
-                } else {
-                    ""
-                }
-            );
+        let stopped = Instant::now();
+        let result = self.finalize(pending, on_event).await;
+        eprintln!(
+            "ElevenLabs: {} of {} commit(s) answered, finished {} ms after stop",
+            self.commits_answered,
+            self.commits_sent,
+            stopped.elapsed().as_millis(),
+        );
+        match result {
+            // Only a rewrite can still be missing; the transcript is complete.
+            Err(error) if self.answered() => {
+                eprintln!("ElevenLabs finalization: {error}");
+                Ok(())
+            }
+            result => result,
         }
-        Ok(())
     }
 
-    /// Returns whether the safety limit was hit with commits still unanswered.
+    fn answered(&self) -> bool {
+        self.commits_answered >= self.commits_sent
+    }
+
     async fn finalize(
         &mut self,
         pending: &mut String,
         on_event: &mut impl FnMut(TranscriptEvent),
-    ) -> Result<bool> {
-        // A commit without new speech gets nothing back but an empty transcript
-        // or `commit_throttled`, so only send one when there may be words.
-        if self.segmenter.has_voice() {
+    ) -> Result<()> {
+        // Last words can be too soft to pass as voice, so commit whatever is left,
+        // unless the whole recording was silent: silence can come back as "Mm-hmm."
+        let heard = self.segmenter.heard_voice || !pending.is_empty();
+        if heard && self.segmenter.uncommitted > 0 {
             self.segmenter.committed();
-            self.send_chunk(&[], true).await?;
+            self.send_chunk(Vec::new(), true).await?;
         }
 
         let started = Instant::now();
         let commit_deadline = started + self.finalize_timeout;
         let edit_deadline = started + self.edit_timeout;
         loop {
-            let answered = self.commits_answered >= self.commits_sent;
+            let answered = self.answered();
             let deadline = match (answered, self.awaiting_edits.is_empty()) {
-                (true, true) => return Ok(false),
+                (true, true) => return Ok(()),
                 (true, false) => edit_deadline,
                 (false, true) => commit_deadline,
                 (false, false) => commit_deadline.max(edit_deadline),
             };
-            let Ok(message) = tokio::time::timeout_at(deadline, self.socket.next()).await else {
-                return Ok(!answered);
+            let message = match tokio::time::timeout_at(deadline, self.socket.next()).await {
+                Ok(message) => message,
+                Err(_) if answered => return Ok(()),
+                Err(_) => return Err("ElevenLabs did not answer".into()),
             };
-            let Some(text) = self.handle(message).await? else {
-                return Ok(false);
-            };
+            let text = self.handle(message).await?.ok_or(CLOSED)?;
             self.dispatch(&text, pending, on_event)?;
         }
     }
 
-    async fn send_chunk(&mut self, chunk: &[u8], commit: bool) -> Result<()> {
+    async fn send_chunk(&mut self, chunk: Vec<u8>, commit: bool) -> Result<()> {
         let message = serde_json::json!({
             "message_type": "input_audio_chunk",
-            "audio_base_64": STANDARD.encode(chunk),
+            "audio_base_64": STANDARD.encode(&chunk),
             "commit": commit,
             "sample_rate": self.sample_rate,
         });
+        // Kept before sending, so a failed send doesn't lose it.
+        if let Some(segment) = self.unanswered.back_mut()
+            && !chunk.is_empty()
+        {
+            segment.push(chunk);
+        }
+        if commit {
+            self.commits_sent += 1;
+            self.unanswered.push_back(Vec::new());
+        }
         self.socket
             .send(Message::Text(message.to_string().into()))
             .await?;
-        if commit {
-            self.commits_sent += 1;
-        }
         Ok(())
     }
 
@@ -470,6 +518,9 @@ impl ElevenLabs {
             }
             ServerMessage::Committed(text) => {
                 self.commits_answered += 1;
+                if self.unanswered.len() > 1 {
+                    self.unanswered.pop_front();
+                }
                 pending.clear();
                 if self.editing && !text.trim().is_empty() {
                     self.awaiting_edits.push(text.clone());
@@ -488,6 +539,16 @@ impl ElevenLabs {
             }
             ServerMessage::Language(code) if !code.trim().is_empty() => {
                 on_event(TranscriptEvent::Language(code.trim().to_owned()));
+            }
+            ServerMessage::Throttled => {
+                self.commits_answered += 1;
+                // The server didn't take this commit, so its audio is still open.
+                if self.unanswered.len() > 1
+                    && let Some(open) = self.unanswered.pop_back()
+                    && let Some(segment) = self.unanswered.back_mut()
+                {
+                    segment.extend(open);
+                }
             }
             ServerMessage::Error(error) => return Err(io::Error::other(error).into()),
             ServerMessage::SessionStarted(_)
@@ -660,7 +721,6 @@ mod tests {
         let audio = [speech(20), silence(30)].concat();
         let mut segmenter = Segmenter::new(RATE);
         assert_eq!(commits(&mut segmenter, &audio), [20 + 14]);
-        assert!(!segmenter.has_voice());
     }
 
     #[test]
@@ -677,7 +737,7 @@ mod tests {
     fn does_not_commit_silence_alone() {
         let mut segmenter = Segmenter::new(RATE);
         assert_eq!(commits(&mut segmenter, &silence(150)), Vec::<usize>::new());
-        assert!(!segmenter.has_voice());
+        assert!(!segmenter.heard_voice);
     }
 
     #[test]
@@ -715,12 +775,14 @@ mod tests {
         let early = commits(&mut segmenter, &background);
         assert_eq!(early.len(), 1);
         assert!((50..=70).contains(&early[0]), "{early:?}");
-        assert!(!segmenter.has_voice());
 
         let mut audio = speech(10);
         audio.extend((0..20).map(|_| noise(600.0)));
         assert_eq!(commits(&mut segmenter, &audio), [10 + 14]);
     }
+
+    /// Makes the fake server close the connection instead of replying.
+    const CLOSE: &str = "close";
 
     /// Fake realtime server: for every received audio message, `respond` returns the
     /// JSON replies to send (given whether that message was a commit).
@@ -739,6 +801,10 @@ mod tests {
                 let value: serde_json::Value = serde_json::from_str(&text).unwrap();
                 for (delay_ms, reply) in respond(value["commit"].as_bool().unwrap_or(false)) {
                     tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    if reply == CLOSE {
+                        let _ = socket.close(None).await;
+                        return;
+                    }
                     if socket.send(Message::Text(reply.into())).await.is_err() {
                         return;
                     }
@@ -808,27 +874,43 @@ mod tests {
         finalize_timeout: Duration,
         edit_timeout: Duration,
     ) -> Vec<TranscriptEvent> {
+        let (events, result) = attempt(url, audio, options, finalize_timeout, edit_timeout).await;
+        result.unwrap();
+        events
+    }
+
+    /// One session, with its events (except partials) and how it ended.
+    async fn attempt(
+        url: &str,
+        audio: Vec<Vec<u8>>,
+        options: &TranscriptionOptions,
+        finalize_timeout: Duration,
+        edit_timeout: Duration,
+    ) -> (Vec<TranscriptEvent>, std::result::Result<(), Interrupted>) {
         let mut client = ElevenLabs::connect_to(url, "key", RATE, options)
             .await
             .unwrap();
         client.finalize_timeout = finalize_timeout;
         client.edit_timeout = edit_timeout;
-        let (audio_tx, audio_rx) = mpsc::unbounded_channel();
-        for chunk in audio {
-            audio_tx.send(chunk).unwrap();
-        }
+        let (audio_tx, mut audio_rx) = mpsc::unbounded_channel();
         drop(audio_tx);
 
         let mut events = Vec::new();
-        client
-            .run(audio_rx, |event| {
+        let result = client
+            .run(audio, &mut audio_rx, |event| {
                 if !matches!(event, TranscriptEvent::Partial(_)) {
                     events.push(event);
                 }
             })
-            .await
-            .unwrap();
-        events
+            .await;
+        (events, result)
+    }
+
+    async fn interrupted(url: &str, audio: Vec<Vec<u8>>) -> (Vec<TranscriptEvent>, Interrupted) {
+        let options = TranscriptionOptions::default();
+        let timeout = Duration::from_millis(300);
+        let (events, result) = attempt(url, audio, &options, timeout, timeout).await;
+        (events, result.unwrap_err())
     }
 
     fn editing() -> TranscriptionOptions {
@@ -881,14 +963,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn skips_the_final_commit_after_a_pause() {
-        let url = fake_server(per_commit(|_| vec![(10, committed("only"))])).await;
+    async fn commits_what_follows_the_last_pause_even_if_quiet() {
+        let url = fake_server(per_commit(|commit| match commit {
+            1 => vec![(10, committed("loud"))],
+            _ => vec![(10, committed("soft ending"))],
+        }))
+        .await;
 
-        let started = Instant::now();
         let audio = [speech(5), silence(20)].concat();
         let committed = transcribe(&url, audio, Duration::from_secs(5)).await;
-        assert_eq!(committed, ["only"]);
-        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(committed, ["loud", "soft ending"]);
+    }
+
+    #[tokio::test]
+    async fn does_not_commit_a_silent_recording() {
+        let url = fake_server(per_commit(|_| vec![(0, committed("Mm-hmm."))])).await;
+        let committed = transcribe(&url, silence(20), FINALIZE_TIMEOUT).await;
+        assert!(committed.is_empty(), "{committed:?}");
     }
 
     #[tokio::test]
@@ -963,45 +1054,88 @@ mod tests {
         assert_eq!(committed, ["hi there"]);
     }
 
+    const ALMOST: &str = r#"{"message_type":"partial_transcript","text":"almost"}"#;
+    const THROTTLED: &str = r#"{"message_type":"commit_throttled","error":"too short"}"#;
+
     #[tokio::test]
-    async fn falls_back_to_partial_at_the_safety_limit() {
-        let url = fake_server(|commit| {
-            if commit {
-                vec![]
-            } else {
-                vec![(
-                    0,
-                    r#"{"message_type":"partial_transcript","text":"almost"}"#,
-                )]
-            }
-        })
+    async fn returns_the_audio_of_an_unanswered_commit() {
+        let url = fake_server(|commit| if commit { vec![] } else { vec![(0, ALMOST)] }).await;
+
+        let (events, interrupted) = interrupted(&url, speech(3)).await;
+        assert!(events.is_empty(), "{events:?}");
+        assert!(interrupted.retry);
+        assert_eq!(interrupted.audio, speech(3));
+        assert_eq!(interrupted.partial, "almost");
+    }
+
+    #[tokio::test]
+    async fn returns_only_unanswered_audio_when_the_connection_closes() {
+        let url = fake_server(per_commit(|commit| match commit {
+            1 => vec![(0, committed("first"))],
+            _ => vec![(0, CLOSE)],
+        }))
         .await;
 
-        let started = Instant::now();
-        let committed = transcribe(&url, speech(1), Duration::from_millis(300)).await;
-        assert_eq!(committed, ["almost"]);
-        assert!(started.elapsed() >= Duration::from_millis(300));
+        let (events, interrupted) = interrupted(&url, two_segments()).await;
+        assert_eq!(events, [TranscriptEvent::Committed("first".into())]);
+        assert!(interrupted.retry);
+        // The pause commit went out with the 15th quiet chunk.
+        assert_eq!(interrupted.audio, speech(5));
+    }
+
+    #[tokio::test]
+    async fn closing_mid_speech_loses_no_audio() {
+        let url = fake_server(|_| vec![(0, CLOSE)]).await;
+        let audio: Vec<Vec<u8>> = (1..=40).map(|index| tone(index * 100)).collect();
+
+        let (events, interrupted) = interrupted(&url, audio.clone()).await;
+        assert!(events.is_empty(), "{events:?}");
+        assert_eq!(interrupted.audio, audio);
+
+        // A new session picks up the returned audio before the live audio.
+        let url = fake_server(per_commit(|_| vec![(0, committed("all of it"))])).await;
+        let client = ElevenLabs::connect_to(&url, "key", RATE, &TranscriptionOptions::default())
+            .await
+            .unwrap();
+        let (audio_tx, mut audio_rx) = mpsc::unbounded_channel();
+        audio_tx.send(tone(9_000)).unwrap();
+        drop(audio_tx);
+        let mut events = Vec::new();
+        client
+            .run(interrupted.audio, &mut audio_rx, |event| events.push(event))
+            .await
+            .unwrap();
+        assert_eq!(events, [TranscriptEvent::Committed("all of it".into())]);
+    }
+
+    #[tokio::test]
+    async fn does_not_retry_permanent_errors() {
+        let url =
+            fake_server(|_| vec![(0, r#"{"message_type":"auth_error","error":"bad key"}"#)]).await;
+        let (_, interrupted) = interrupted(&url, speech(3)).await;
+        assert!(!interrupted.retry);
+        assert_eq!(interrupted.error, "auth_error: bad key");
+        assert_eq!(interrupted.audio, speech(3));
     }
 
     #[tokio::test]
     async fn falls_back_to_partial_when_commit_is_rejected() {
-        let url = fake_server(|commit| {
-            if commit {
-                vec![(
-                    0,
-                    r#"{"message_type":"commit_throttled","error":"too short"}"#,
-                )]
-            } else {
-                vec![(
-                    0,
-                    r#"{"message_type":"partial_transcript","text":"almost"}"#,
-                )]
-            }
-        })
-        .await;
+        let url = fake_server(|commit| vec![(0, if commit { THROTTLED } else { ALMOST })]).await;
 
         let committed = transcribe(&url, speech(1), Duration::from_millis(300)).await;
         assert_eq!(committed, ["almost"]);
+    }
+
+    #[tokio::test]
+    async fn a_rejected_commit_keeps_waiting_for_earlier_ones() {
+        let url = fake_server(per_commit(|commit| match commit {
+            1 => vec![],
+            _ => vec![(0, THROTTLED), (50, committed("first"))],
+        }))
+        .await;
+
+        let committed = transcribe(&url, two_segments(), Duration::from_secs(5)).await;
+        assert_eq!(committed, ["first"]);
     }
 
     /// 16 kHz mono PCM of `text` spoken by macOS `say`.
@@ -1040,7 +1174,7 @@ mod tests {
         let mut client = ElevenLabs::connect(&live_key(), RATE, &TranscriptionOptions::default())
             .await
             .unwrap();
-        let (audio_tx, audio_rx) = mpsc::unbounded_channel();
+        let (audio_tx, mut audio_rx) = mpsc::unbounded_channel();
         let chunks = into_chunks(&pcm);
         let feeder = tokio::spawn(async move {
             for chunk in chunks {
@@ -1053,7 +1187,7 @@ mod tests {
 
         let mut texts = Vec::new();
         client
-            .transcribe(audio_rx, &mut |event| {
+            .transcribe(Vec::new(), &mut audio_rx, &mut |event| {
                 if let TranscriptEvent::Committed(text) = event {
                     texts.push(text);
                 }
@@ -1099,9 +1233,9 @@ mod tests {
         let audio = [into_chunks(&say("Hello there.")), silence(20)];
         for (index, chunks) in audio.iter().enumerate() {
             for chunk in chunks {
-                client.send_chunk(chunk, false).await.unwrap();
+                client.send_chunk(chunk.clone(), false).await.unwrap();
             }
-            client.send_chunk(&[], true).await.unwrap();
+            client.send_chunk(Vec::new(), true).await.unwrap();
             let deadline = Instant::now() + Duration::from_secs(10);
             while client.commits_answered <= index {
                 let message = tokio::time::timeout_at(deadline, client.socket.next())

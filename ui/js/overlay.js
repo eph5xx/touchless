@@ -47,7 +47,9 @@ function renderContent() {
     $("committed").textContent = finished.error ?? (finished.text || "Nothing heard");
     $("committed").className = finished.text || finished.error ? "" : "placeholder";
     $("partial").textContent = "";
-    const delivery = DELIVERY_LABELS[finished.delivery] ?? "";
+    const delivery = [DELIVERY_LABELS[finished.delivery], finished.used_fallback && "Whisper"]
+      .filter(Boolean)
+      .join(" · ");
     if (!minimal()) $("meta").textContent = finished.error ? "" : delivery;
     else if (kind === "failed") $("meta").textContent = "Failed";
     else if (kind === "empty") $("meta").textContent = "Nothing heard";
