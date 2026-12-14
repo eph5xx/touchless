@@ -11,14 +11,16 @@ use std::{
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::{mpsc, oneshot};
+use whisper_rs::WhisperContext;
 
 use crate::{
+    cleanup,
     db::Db,
     elevenlabs::{self, ElevenLabs, TranscriptEvent},
     external,
     hotkey::{Hotkey, HotkeyStatus},
     microphone::Microphone,
-    models::{LocalModel, ModelStore},
+    models::{LocalModel, ModelStore, WhisperModel},
     openai::OpenAi,
     overlay::Overlay,
     paste::{self, Delivery},
@@ -33,7 +35,9 @@ use crate::{
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
 /// Keeps the microphone open briefly after stop so the last syllable is captured.
-const POST_ROLL: Duration = Duration::from_millis(150);
+const POST_ROLL: Duration = Duration::from_millis(300);
+/// How often one dictation may reconnect to ElevenLabs.
+const MAX_RECONNECTS: usize = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -70,6 +74,8 @@ struct Finished {
     delivery: Option<Delivery>,
     error: Option<String>,
     cancelled: bool,
+    /// ElevenLabs failed, so Whisper transcribed the rest on this Mac.
+    used_fallback: bool,
 }
 
 struct Segment {
@@ -79,13 +85,22 @@ struct Segment {
 
 /// Committed transcript pieces; an `edited_transcript` replaces its piece.
 #[derive(Default)]
-struct Segments(Vec<Segment>);
+struct Segments {
+    pieces: Vec<Segment>,
+    cleanup: Option<Cleanup>,
+}
+
+/// How to tidy up ElevenLabs transcripts; see `cleanup`.
+#[derive(Clone, Copy)]
+struct Cleanup {
+    remove_fillers: bool,
+}
 
 impl Segments {
     fn commit(&mut self, text: &str) {
         let text = text.trim();
         if !text.is_empty() {
-            self.0.push(Segment {
+            self.pieces.push(Segment {
                 raw: text.to_owned(),
                 edited: None,
             });
@@ -95,7 +110,7 @@ impl Segments {
     fn edit(&mut self, original: &str, edited: &str) {
         let original = original.trim();
         if let Some(segment) = self
-            .0
+            .pieces
             .iter_mut()
             .find(|segment| segment.edited.is_none() && segment.raw == original)
         {
@@ -109,7 +124,7 @@ impl Segments {
         let mut joined = String::new();
         let mut previous_multiline = false;
         for text in self
-            .0
+            .pieces
             .iter()
             .map(|segment| segment.edited.as_deref().unwrap_or(&segment.raw))
             .filter(|text| !text.is_empty())
@@ -125,7 +140,11 @@ impl Segments {
             joined.push_str(text);
             previous_multiline = multiline;
         }
-        joined
+        // Artifacts often span two pieces, so clean the joined text.
+        match self.cleanup {
+            Some(Cleanup { remove_fillers }) => cleanup::clean(&joined, remove_fillers),
+            None => joined,
+        }
     }
 }
 
@@ -134,6 +153,7 @@ struct Inner {
     segments: Segments,
     /// Languages ElevenLabs detected for the committed pieces.
     languages: Vec<String>,
+    used_fallback: bool,
     /// From the overlay's `show` for this dictation; `None` when the pop-up is off.
     overlay_token: Option<u64>,
     stop: Option<std_mpsc::Sender<()>>,
@@ -167,6 +187,7 @@ impl Recorder {
                 },
                 segments: Segments::default(),
                 languages: Vec::new(),
+                used_fallback: false,
                 overlay_token: None,
                 stop: None,
                 abort: None,
@@ -198,6 +219,7 @@ impl Recorder {
                 inner.aborted = Arc::clone(&aborted);
                 inner.segments = Segments::default();
                 inner.languages.clear();
+                inner.used_fallback = false;
                 let snapshot = &mut inner.snapshot;
                 snapshot.status = Status::Connecting;
                 snapshot.started_at = Some(now_ms());
@@ -286,7 +308,7 @@ impl Recorder {
             _ => return self.aborted(),
         };
 
-        let (text, started_at, languages, overlay_token, cancelled) = {
+        let (text, started_at, languages, overlay_token, cancelled, used_fallback) = {
             let mut inner = self.inner.lock().unwrap();
             // Dropping the sender also stops the microphone thread on error paths.
             inner.stop = None;
@@ -297,6 +319,7 @@ impl Recorder {
                 std::mem::take(&mut inner.languages),
                 inner.overlay_token,
                 inner.snapshot.cancelled,
+                inner.used_fallback,
             )
         };
 
@@ -344,6 +367,7 @@ impl Recorder {
                 delivery,
                 error: error.clone(),
                 cancelled,
+                used_fallback,
             },
         );
         let hide_delay = match (&error, text.is_empty()) {
@@ -393,6 +417,7 @@ impl Recorder {
                 delivery: None,
                 error: None,
                 cancelled: true,
+                used_fallback: false,
             },
         );
         self.update(|snapshot| {
@@ -434,7 +459,7 @@ impl Recorder {
         let settings = self.app.state::<Settings>();
         let options = settings.transcription();
         match settings.engine().local() {
-            None => self.record_elevenlabs(stop, options).await,
+            None => self.record_elevenlabs(stop, options, aborted).await,
             Some(model) => self.record_whisper(stop, model, options, aborted).await,
         }
     }
@@ -443,29 +468,121 @@ impl Recorder {
         self: &Arc<Self>,
         stop: std_mpsc::Receiver<()>,
         options: TranscriptionOptions,
+        aborted: Arc<AtomicBool>,
     ) -> Result<()> {
+        self.inner.lock().unwrap().segments.cleanup = Some(Cleanup {
+            remove_fillers: options.no_verbatim,
+        });
         let api_key = self
             .app
             .state::<Settings>()
             .api_key(Provider::ElevenLabs)
             .ok_or("Add your ElevenLabs API key in Settings to start dictating.")?;
 
-        let (sample_rate, audio_rx) = open_microphone(stop, self.microphone()).await?;
+        let (sample_rate, mut audio_rx) = open_microphone(stop, self.microphone()).await?;
         if !elevenlabs::SAMPLE_RATES.contains(&sample_rate) {
             return Err(format!(
                 "this microphone's sample rate ({sample_rate}) is not supported by ElevenLabs"
             )
             .into());
         }
-        let client = ElevenLabs::connect(&api_key, sample_rate, &options).await?;
 
+        // The microphone keeps buffering, so nothing is lost while reconnecting.
+        let mut audio = Vec::new();
+        let mut partial = String::new();
+        let mut reconnects = 0;
+        let error = loop {
+            let client = match ElevenLabs::connect(&api_key, sample_rate, &options).await {
+                Ok(client) => client,
+                Err(error) => break error.to_string(),
+            };
+            self.listening();
+            let Err(interrupted) = client
+                .run(std::mem::take(&mut audio), &mut audio_rx, |event| {
+                    self.apply(event)
+                })
+                .await
+            else {
+                return Ok(());
+            };
+            eprintln!("ElevenLabs was interrupted: {}", interrupted.error);
+            audio = interrupted.audio;
+            partial = interrupted.partial;
+            if !interrupted.retry || reconnects == MAX_RECONNECTS {
+                break interrupted.error;
+            }
+            reconnects += 1;
+        };
+
+        let finished = self
+            .finish_locally(audio, audio_rx, sample_rate, &options, aborted)
+            .await;
+        let failure = match finished {
+            Ok(true) => {
+                self.inner.lock().unwrap().used_fallback = true;
+                return Ok(());
+            }
+            // Whisper heard nothing, so there was only what ElevenLabs made of it.
+            Ok(false) => None,
+            Err(fallback) => Some(format!(
+                "Some of this dictation may be missing. {error}. {fallback}"
+            )),
+        };
+        if !partial.trim().is_empty() {
+            self.apply(TranscriptEvent::Committed(partial));
+        }
+        failure.map_or(Ok(()), |failure| Err(failure.into()))
+    }
+
+    /// Takes over from ElevenLabs: keeps recording until stopped, then transcribes
+    /// `audio` and the rest with a downloaded Whisper model. Returns whether it
+    /// heard anything.
+    async fn finish_locally(
+        &self,
+        mut audio: Vec<Vec<u8>>,
+        mut audio_rx: mpsc::UnboundedReceiver<Vec<u8>>,
+        sample_rate: u32,
+        options: &TranscriptionOptions,
+        aborted: Arc<AtomicBool>,
+    ) -> Result<bool> {
+        let models = self.app.state::<ModelStore>();
+        let model = WhisperModel::ALL
+            .into_iter()
+            .find(|model| models.is_downloaded(*model))
+            .ok_or(
+                "Download a local model in Settings → Models to keep going without ElevenLabs.",
+            )?;
+        eprintln!("Finishing this dictation with {}", model.name());
+        self.listening();
+
+        let path = models.path(model);
+        let model = LocalModel::Builtin(model);
+        let whisper = Arc::clone(self.app.state::<Arc<LocalWhisper>>().inner());
+        let (context, ()) = tokio::join!(whisper.ready(model.clone(), path), async {
+            while let Some(chunk) = audio_rx.recv().await {
+                audio.push(chunk);
+            }
+        });
+        let result = match context {
+            Ok(context) => {
+                self.transcribe_locally(context, &model, audio, sample_rate, options, aborted)
+                    .await
+            }
+            Err(error) => Err(error.into()),
+        };
+        // ElevenLabs stays the engine, so don't keep the model in memory.
+        if self.app.state::<Settings>().engine().local().is_none() {
+            whisper.unload();
+        }
+        result
+    }
+
+    fn listening(&self) {
         self.update(|snapshot| {
             if snapshot.status == Status::Connecting {
                 snapshot.status = Status::Listening;
             }
         });
-
-        client.run(audio_rx, |event| self.apply(event)).await
     }
 
     /// Records until stopped, then transcribes the whole recording at once.
@@ -500,19 +617,31 @@ impl Recorder {
         // The microphone is already buffering, so nothing is lost while the model loads.
         let whisper = Arc::clone(self.app.state::<Arc<LocalWhisper>>().inner());
         let context = whisper.ready(model.clone(), path).await?;
-        self.update(|snapshot| {
-            if snapshot.status == Status::Connecting {
-                snapshot.status = Status::Listening;
-            }
-        });
+        self.listening();
 
         let mut chunks = Vec::new();
         while let Some(chunk) = audio_rx.recv().await {
             chunks.push(chunk);
         }
+        self.transcribe_locally(context, &model, chunks, sample_rate, &options, aborted)
+            .await
+            .map(|_| ())
+    }
+
+    /// Transcribes a whole recording at once, and rewrites it if that is on.
+    /// Returns whether Whisper heard anything.
+    async fn transcribe_locally(
+        &self,
+        context: Arc<WhisperContext>,
+        model: &LocalModel,
+        chunks: Vec<Vec<u8>>,
+        sample_rate: u32,
+        options: &TranscriptionOptions,
+        aborted: Arc<AtomicBool>,
+    ) -> Result<bool> {
         // Whisper tends to invent text such as "Thank you." for silence.
         if !elevenlabs::contains_voice(&chunks, sample_rate) {
-            return Ok(());
+            return Ok(false);
         }
 
         let started = std::time::Instant::now();
@@ -530,6 +659,7 @@ impl Recorder {
         );
 
         let text = transcript.text;
+        let heard = !text.trim().is_empty();
         self.apply(TranscriptEvent::Committed(text.clone()));
         if let Some(language) = transcript.language {
             self.apply(TranscriptEvent::Language(language));
@@ -541,8 +671,7 @@ impl Recorder {
                 .openai_ready()
                 .then(|| OpenAi::from_settings(&settings))
         };
-        if let (Some(instruction), Some(openai), false) =
-            (options.edit_instruction(), openai, text.trim().is_empty())
+        if let (Some(instruction), Some(openai), true) = (options.edit_instruction(), openai, heard)
         {
             match rewrite(openai, instruction, &text).await {
                 Ok(edited) => self.apply(TranscriptEvent::Edited {
@@ -552,7 +681,7 @@ impl Recorder {
                 Err(error) => eprintln!("rewrite failed, keeping the transcript: {error}"),
             }
         }
-        Ok(())
+        Ok(heard)
     }
 
     /// The id of the microphone picked in Settings; `None` uses the default input.
@@ -693,6 +822,22 @@ mod tests {
         segments.commit("");
         segments.commit("world");
         assert_eq!(segments.text(), "hello world");
+    }
+
+    #[test]
+    fn cleans_artifacts_that_span_two_pieces() {
+        let mut segments = Segments {
+            cleanup: Some(Cleanup {
+                remove_fillers: true,
+            }),
+            ..Default::default()
+        };
+        segments.commit("so the agent-");
+        segments.commit("Mm-hmm ... can read it");
+        assert_eq!(segments.text(), "so the agent can read it");
+        // Edits still find their piece by the text ElevenLabs sent.
+        segments.edit("so the agent-", "So the agent");
+        assert_eq!(segments.pieces[0].edited.as_deref(), Some("So the agent"));
     }
 
     #[test]
