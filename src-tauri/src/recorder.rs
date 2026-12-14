@@ -319,7 +319,13 @@ impl Recorder {
                 .get_webview_window("main")
                 .and_then(|window| window.is_focused().ok())
                 .unwrap_or(false);
-            match paste::deliver(&text, &preferences, touchless_focused) {
+            let transcript = text.clone();
+            let delivered = tauri::async_runtime::spawn_blocking(move || {
+                paste::deliver(&transcript, &preferences, touchless_focused)
+            })
+            .await
+            .unwrap_or_else(|error| Err(error.to_string()));
+            match delivered {
                 Ok(outcome) => delivery = Some(outcome),
                 Err(paste_error) => {
                     error.get_or_insert(format!("could not paste: {paste_error}"));
@@ -339,6 +345,7 @@ impl Recorder {
         );
         let hide_delay = match (&error, text.is_empty()) {
             (Some(_), _) => Duration::from_millis(3_500),
+            _ if delivery == Some(Delivery::NeedsAccessibility) => Duration::from_millis(3_500),
             (None, true) => Duration::from_millis(1_200),
             (None, false) => Duration::from_millis(1_400),
         };

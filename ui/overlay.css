@@ -101,8 +101,13 @@ svg {
 .done .check,
 .empty .check,
 .failed .cross,
+.blocked .cross,
 .cancelled .cross {
   display: block;
+}
+
+.blocked .cross {
+  stroke: #e3af59;
 }
 
 .empty .check,

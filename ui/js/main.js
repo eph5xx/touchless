@@ -16,6 +16,7 @@ const PAGES = ["dictate", "history", "plugins", "mcp", "settings"];
 const DELIVERY_MESSAGES = {
   pasted: "Pasted into the active app",
   copied: "Copied to clipboard",
+  needs_accessibility: "Copied, not pasted. Touchless needs Accessibility access to paste.",
   saved: "Saved to history",
 };
 const CANCELLED_MESSAGE = "Cancelled. Saved to history, not pasted.";
