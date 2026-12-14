@@ -11,7 +11,7 @@ pub struct Transcript {
     pub text: String,
     pub created_at: i64,
     pub duration_ms: i64,
-    /// Esc ended the dictation, so it was saved but not pasted.
+    /// Pressing Esc twice ended the dictation, so it was saved but not pasted.
     pub cancelled: bool,
     pub plugin_results: Vec<PluginResult>,
 }

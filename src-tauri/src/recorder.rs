@@ -45,6 +45,12 @@ pub enum Status {
     Finalizing,
 }
 
+impl Status {
+    fn is_recording(self) -> bool {
+        matches!(self, Self::Connecting | Self::Listening)
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Snapshot {
     pub status: Status,
@@ -53,7 +59,7 @@ pub struct Snapshot {
     pub partial: String,
     pub error: Option<String>,
     pub hotkey: HotkeyStatus,
-    /// Esc was pressed: the transcript is still finished and saved, but not pasted.
+    /// Esc was pressed twice: the transcript is still finished and saved, but not pasted.
     pub cancelled: bool,
 }
 
@@ -235,13 +241,10 @@ impl Recorder {
     }
 
     /// Stops the current dictation and still saves it to history, but never
-    /// pastes it or runs plugins on it.
+    /// pastes it or runs plugins on it. Once stopped, it is too late to cancel.
     pub fn cancel(&self) {
         let mut inner = self.inner.lock().unwrap();
-        if inner.snapshot.status == Status::Idle
-            || inner.snapshot.cancelled
-            || inner.aborted.load(Ordering::SeqCst)
-        {
+        if !inner.snapshot.status.is_recording() || inner.aborted.load(Ordering::SeqCst) {
             return;
         }
         if let Some(stop) = inner.stop.take() {
@@ -594,7 +597,7 @@ impl Recorder {
         let _ = self.app.emit("recorder-state", snapshot);
         tray::set_status(&self.app, snapshot.status);
         if let Some(hotkey) = self.app.try_state::<Hotkey>() {
-            hotkey.set_dictating(snapshot.status != Status::Idle);
+            hotkey.set_dictating(snapshot.status.is_recording());
         }
     }
 }

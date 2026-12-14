@@ -224,7 +224,7 @@ function renderEntry(entry) {
         entry.cancelled
           ? el(
               "span",
-              { className: "history-cancelled", title: "Esc was pressed, so this wasn't pasted." },
+              { className: "history-cancelled", title: "You cancelled this, so it wasn't pasted." },
               "Cancelled",
             )
           : null,
