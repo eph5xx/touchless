@@ -41,6 +41,15 @@ function renderContent() {
     return;
   }
 
+  if (finished?.delivery === "needs_accessibility" && !finished.error) {
+    pill.className = "pill blocked";
+    $("committed").textContent = "Can't paste. Press ⌘V";
+    $("committed").className = "";
+    $("partial").textContent = "";
+    $("meta").textContent = minimal() ? "Press ⌘V" : "Copied";
+    return;
+  }
+
   if (finished) {
     const kind = finished.error ? "failed" : finished.text ? "done" : "empty";
     pill.className = `pill ${kind}`;
