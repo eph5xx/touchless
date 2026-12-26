@@ -146,12 +146,80 @@ fn realtime_url(base_url: &str, sample_rate: u32, options: &TranscriptionOptions
     Ok(url)
 }
 
-/// Decides when to commit from the loudness of each 16-bit mono PCM chunk.
-struct Segmenter {
-    sample_rate: u32,
+/// How loud a chunk is next to the background before it.
+#[derive(Clone, Copy)]
+pub struct Loudness {
+    level: f64,
+    background: f64,
+}
+
+impl Loudness {
+    fn is_speech(self) -> bool {
+        self.exceeds(SPEECH_RATIO)
+    }
+
+    /// Whether something may have been said, even softly.
+    pub fn may_be_voice(self) -> bool {
+        self.exceeds(VOICE_RATIO)
+    }
+
+    fn exceeds(self, ratio: f64) -> bool {
+        self.level > (self.background * ratio).max(MIN_SPEECH_LEVEL)
+    }
+}
+
+/// Measures 16-bit mono PCM chunks against the quietest recent one.
+pub struct LoudnessMeter {
     /// `(rms, samples)` of recent chunks, covering at least `BACKGROUND_WINDOW`.
     recent: VecDeque<(f64, usize)>,
     recent_samples: usize,
+    window: usize,
+}
+
+impl LoudnessMeter {
+    pub fn new(sample_rate: u32) -> Self {
+        Self {
+            recent: VecDeque::new(),
+            recent_samples: 0,
+            window: samples(sample_rate, BACKGROUND_WINDOW),
+        }
+    }
+
+    /// A silent prior holds the background at zero until a full window of real
+    /// audio has been heard, so speech right at the start counts.
+    fn after_silence(sample_rate: u32) -> Self {
+        let mut meter = Self::new(sample_rate);
+        meter.recent.push_back((0.0, meter.window));
+        meter.recent_samples = meter.window;
+        meter
+    }
+
+    pub fn push(&mut self, chunk: &[u8]) -> Loudness {
+        let level = rms(chunk);
+        let background = self
+            .recent
+            .iter()
+            .map(|(level, _)| *level)
+            .fold(f64::INFINITY, f64::min);
+
+        let count = chunk.len() / 2;
+        self.recent.push_back((level, count));
+        self.recent_samples += count;
+        while let Some(&(_, oldest)) = self.recent.front() {
+            if self.recent_samples - oldest < self.window {
+                break;
+            }
+            self.recent.pop_front();
+            self.recent_samples -= oldest;
+        }
+        Loudness { level, background }
+    }
+}
+
+/// Decides when to commit from the loudness of each 16-bit mono PCM chunk.
+struct Segmenter {
+    sample_rate: u32,
+    meter: LoudnessMeter,
     uncommitted: usize,
     /// Samples of quiet since the last speech chunk.
     quiet: usize,
@@ -162,13 +230,9 @@ struct Segmenter {
 
 impl Segmenter {
     fn new(sample_rate: u32) -> Self {
-        let window = samples(sample_rate, BACKGROUND_WINDOW);
         Self {
             sample_rate,
-            // A silent prior holds the background at zero until a full window
-            // of real audio has been heard, so speech right at the start counts.
-            recent: VecDeque::from([(0.0, window)]),
-            recent_samples: window,
+            meter: LoudnessMeter::after_silence(sample_rate),
             uncommitted: 0,
             quiet: 0,
             speech: false,
@@ -182,26 +246,10 @@ impl Segmenter {
         if count == 0 {
             return false;
         }
-        let level = rms(chunk);
-        let background = self
-            .recent
-            .iter()
-            .map(|(level, _)| *level)
-            .fold(f64::INFINITY, f64::min);
-        let is_speech = level > (background * SPEECH_RATIO).max(MIN_SPEECH_LEVEL);
-        if level > (background * VOICE_RATIO).max(MIN_SPEECH_LEVEL) {
+        let loudness = self.meter.push(chunk);
+        let is_speech = loudness.is_speech();
+        if loudness.may_be_voice() {
             self.heard_voice = true;
-        }
-
-        self.recent.push_back((level, count));
-        self.recent_samples += count;
-        let window = samples(self.sample_rate, BACKGROUND_WINDOW);
-        while let Some(&(_, oldest)) = self.recent.front() {
-            if self.recent_samples - oldest < window {
-                break;
-            }
-            self.recent.pop_front();
-            self.recent_samples -= oldest;
         }
 
         self.uncommitted += count;
@@ -238,7 +286,7 @@ pub fn contains_voice(chunks: &[Vec<u8>], sample_rate: u32) -> bool {
     segmenter.heard_voice
 }
 
-fn samples(sample_rate: u32, duration: Duration) -> usize {
+pub fn samples(sample_rate: u32, duration: Duration) -> usize {
     (sample_rate as u128 * duration.as_millis() / 1_000) as usize
 }
 
