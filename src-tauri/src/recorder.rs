@@ -34,8 +34,6 @@ use crate::{
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
-/// Keeps the microphone open briefly after stop so the last syllable is captured.
-const POST_ROLL: Duration = Duration::from_millis(300);
 /// How often one dictation may reconnect to ElevenLabs.
 const MAX_RECONNECTS: usize = 2;
 
@@ -251,9 +249,6 @@ impl Recorder {
                 let snapshot = inner.snapshot.clone();
                 drop(inner);
                 self.emit(&snapshot);
-                if self.app.state::<Settings>().preferences().play_sounds {
-                    self.sounds.play(Cue::Stop);
-                }
             }
             Status::Finalizing => {
                 drop(inner);
@@ -479,7 +474,7 @@ impl Recorder {
             .api_key(Provider::ElevenLabs)
             .ok_or("Add your ElevenLabs API key in Settings to start dictating.")?;
 
-        let (sample_rate, mut audio_rx) = open_microphone(stop, self.microphone()).await?;
+        let (sample_rate, mut audio_rx) = self.open_microphone(stop).await?;
         if !elevenlabs::SAMPLE_RATES.contains(&sample_rate) {
             return Err(format!(
                 "this microphone's sample rate ({sample_rate}) is not supported by ElevenLabs"
@@ -613,7 +608,7 @@ impl Recorder {
             }
         };
 
-        let (sample_rate, mut audio_rx) = open_microphone(stop, self.microphone()).await?;
+        let (sample_rate, mut audio_rx) = self.open_microphone(stop).await?;
         // The microphone is already buffering, so nothing is lost while the model loads.
         let whisper = Arc::clone(self.app.state::<Arc<LocalWhisper>>().inner());
         let context = whisper.ready(model.clone(), path).await?;
@@ -684,6 +679,59 @@ impl Recorder {
         Ok(heard)
     }
 
+    /// Opens the microphone picked in Settings; returns its sample rate and the
+    /// 16-bit mono PCM chunks, which end soon after `stop` fires (or at once when
+    /// its sender is dropped).
+    async fn open_microphone(
+        self: &Arc<Self>,
+        stop: std_mpsc::Receiver<()>,
+    ) -> Result<(u32, mpsc::UnboundedReceiver<Vec<u8>>)> {
+        let (audio_tx, audio_rx) = mpsc::unbounded_channel();
+        let (rate_tx, rate_rx) = oneshot::channel();
+        let preferred = self.microphone();
+        let recorder = Arc::clone(self);
+
+        // cpal streams are not guaranteed to be Send, so the stream lives on its own
+        // thread until the recording ends.
+        std::thread::Builder::new()
+            .name("microphone".into())
+            .spawn(move || {
+                let microphone = Microphone::open(preferred.as_deref()).and_then(|microphone| {
+                    microphone.start()?;
+                    Ok(microphone)
+                });
+                match microphone {
+                    Ok(microphone) => {
+                        let _ = rate_tx.send(Ok(microphone.sample_rate()));
+                        microphone.record(&stop, &audio_tx);
+                        // Only now, so the sound doesn't cover the last word.
+                        recorder.play_stop_sound();
+                    }
+                    Err(error) => {
+                        let _ = rate_tx.send(Err(error.to_string()));
+                    }
+                }
+            })?;
+
+        let sample_rate = rate_rx
+            .await
+            .map_err(|_| "microphone thread exited unexpectedly")??;
+        Ok((sample_rate, audio_rx))
+    }
+
+    /// Plays the stop sound, unless the dictation was cancelled or failed.
+    fn play_stop_sound(&self) {
+        let stopped = {
+            let inner = self.inner.lock().unwrap();
+            inner.snapshot.status == Status::Finalizing
+                && !inner.snapshot.cancelled
+                && !inner.aborted.load(Ordering::SeqCst)
+        };
+        if stopped && self.app.state::<Settings>().preferences().play_sounds {
+            self.sounds.play(Cue::Stop);
+        }
+    }
+
     /// The id of the microphone picked in Settings; `None` uses the default input.
     fn microphone(&self) -> Option<String> {
         self.app
@@ -736,44 +784,6 @@ impl Recorder {
             hotkey.set_dictating(snapshot.status.is_recording());
         }
     }
-}
-
-/// Opens the microphone with id `microphone`, or the default input; returns its
-/// sample rate and the 16-bit mono PCM chunks, which end once `stop` fires (or
-/// its sender is dropped).
-async fn open_microphone(
-    stop: std_mpsc::Receiver<()>,
-    microphone: Option<String>,
-) -> Result<(u32, mpsc::UnboundedReceiver<Vec<u8>>)> {
-    let (audio_tx, audio_rx) = mpsc::unbounded_channel();
-    let (rate_tx, rate_rx) = oneshot::channel();
-
-    // cpal streams are not guaranteed to be Send, so the stream lives on its own
-    // thread until the stop signal arrives (or the sender is dropped).
-    std::thread::Builder::new()
-        .name("microphone".into())
-        .spawn(move || {
-            let microphone =
-                Microphone::open(audio_tx, microphone.as_deref()).and_then(|microphone| {
-                    microphone.start()?;
-                    Ok(microphone)
-                });
-            match microphone {
-                Ok(microphone) => {
-                    let _ = rate_tx.send(Ok(microphone.sample_rate()));
-                    let _ = stop.recv();
-                    std::thread::sleep(POST_ROLL);
-                }
-                Err(error) => {
-                    let _ = rate_tx.send(Err(error.to_string()));
-                }
-            }
-        })?;
-
-    let sample_rate = rate_rx
-        .await
-        .map_err(|_| "microphone thread exited unexpectedly")??;
-    Ok((sample_rate, audio_rx))
 }
 
 async fn rewrite(
